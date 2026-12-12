@@ -1,0 +1,36 @@
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # 数据索引不对公网开放。
+    RewriteRule ^data(?:/|$) - [F,L]
+
+    # /api 与 /api.php 等价，具体操作由 action 参数指定。
+    RewriteRule ^api/?$ api.php [L,QSA]
+</IfModule>
+
+<IfModule mod_expires.c>
+    ExpiresActive On
+    ExpiresByType image/jpeg "access plus 1 year"
+    ExpiresByType image/png "access plus 1 year"
+    ExpiresByType image/gif "access plus 1 year"
+    ExpiresByType image/webp "access plus 1 year"
+    ExpiresByType image/bmp "access plus 1 year"
+    ExpiresByType video/mp4 "access plus 1 year"
+    ExpiresByType video/webm "access plus 1 year"
+    ExpiresByType video/ogg "access plus 1 year"
+    ExpiresByType video/quicktime "access plus 1 year"
+    ExpiresByType video/x-msvideo "access plus 1 year"
+    ExpiresByType video/x-matroska "access plus 1 year"
+    ExpiresByType video/x-flv "access plus 1 year"
+    ExpiresByType video/mpeg "access plus 1 year"
+</IfModule>
+
+<IfModule mod_headers.c>
+    <FilesMatch "\.(?:jpe?g|png|gif|webp|bmp)$">
+        Header set Cache-Control "public, max-age=31536000, immutable"
+    </FilesMatch>
+    <FilesMatch "\.(?:mp4|webm|ogv|mov|avi|mkv|flv|mpe?g)$">
+        Header set Cache-Control "public, max-age=31536000, immutable"
+        Header set Accept-Ranges "bytes"
+    </FilesMatch>
+</IfModule>

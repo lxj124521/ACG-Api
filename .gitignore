@@ -1,0 +1,9 @@
+# 运行时数据与上传文件
+/data/
+/imgs/
+/videos/
+
+# 本地日志与系统文件
+*.log
+.DS_Store
+Thumbs.db
