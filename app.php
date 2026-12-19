@@ -75,6 +75,17 @@ function ih_request_host(): string
     return ih_valid_http_host($serverName) ? $serverName : 'localhost';
 }
 
+/**
+ * 首页设备筛选：仅读取显式传入的 device 参数（pc/mobile）。
+ * 未传、device=all 或非法值一律返回空字符串，表示不限设备、在全部图片里随机。
+ */
+function ih_request_device_filter(): string
+{
+    $value = $_GET['device'] ?? $_POST['device'] ?? '';
+    $device = is_scalar($value) ? strtolower(trim((string)$value)) : '';
+    return ($device === 'pc' || $device === 'mobile') ? $device : '';
+}
+
 function ih_base_url(): string
 {
     $configured = trim((string)ih_config('base_url'));
@@ -331,6 +342,73 @@ function ih_random_quote(): ?array
     return $quotes[$index];
 }
 
+/** 从根目录 yulu.txt 读取动漫语录，每行为「语录|出处」。 */
+function ih_anime_quote_candidates(): array
+{
+    $file = __DIR__ . '/yulu.txt';
+    if (!is_file($file)) {
+        return [];
+    }
+    $signature = md5((string)@filemtime($file) . ':' . (int)@filesize($file));
+    $cacheDir = rtrim(str_replace('\\', '/', (string)ih_config('data_dir')), '/');
+    $cacheFile = $cacheDir !== '' ? $cacheDir . '/anime_quote_cache.json' : '';
+    if ($cacheFile !== '' && is_file($cacheFile)) {
+        $cached = json_decode((string)@file_get_contents($cacheFile), true);
+        if (is_array($cached) && ($cached['signature'] ?? '') === $signature
+            && is_array($cached['records'] ?? null)) {
+            return $cached['records'];
+        }
+    }
+
+    $lines = file($file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if ($lines === false) {
+        return [];
+    }
+    $records = [];
+    foreach ($lines as $line) {
+        $line = trim($line);
+        if (strncmp($line, "\xEF\xBB\xBF", 3) === 0) {
+            $line = substr($line, 3);
+        }
+        if ($line === '' || strpos($line, '#') === 0) {
+            continue;
+        }
+        $parts = array_map('trim', explode('|', $line, 2));
+        if (count($parts) !== 2 || $parts[0] === '' || $parts[1] === '') {
+            continue;
+        }
+        [$content, $source] = $parts;
+        $records[] = [
+            'content'  => $content,
+            'source'   => $source,
+            'category' => '动漫语录',
+        ];
+    }
+    if ($cacheFile !== '' && $records && is_dir($cacheDir)) {
+        @file_put_contents($cacheFile, ih_json_encode(['signature' => $signature, 'records' => $records]), LOCK_EX);
+    }
+    return $records;
+}
+
+function ih_random_anime_quote(): ?array
+{
+    $quotes = ih_anime_quote_candidates();
+    $count = count($quotes);
+    if ($count === 0) {
+        return null;
+    }
+    $index = random_int(0, $count - 1);
+    if ($count > 1 && session_status() === PHP_SESSION_ACTIVE && isset($_SESSION['imagehost_anime_quote_index'])) {
+        if ((int)$_SESSION['imagehost_anime_quote_index'] === $index) {
+            $index = ($index + random_int(1, $count - 1)) % $count;
+        }
+    }
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        $_SESSION['imagehost_anime_quote_index'] = $index;
+    }
+    return $quotes[$index];
+}
+
 /**
  * 读取 JSON 索引文件，返回数组；文件不存在或内容损坏时返回默认值。
  */
@@ -436,6 +514,25 @@ function ih_safe_media_path(string $directory, string $relative, array $extensio
 function ih_relative_media_path(string $directory, string $path): string
 {
     return str_replace('\\', '/', substr($path, strlen($directory) + 1));
+}
+
+/**
+ * 按宽高判定图片适用设备：横图归 PC，竖图归手机，正方形两边都能用。
+ * 宽高未知（如索引缺失）时返回 square，调用方按“不限设备”处理。
+ */
+function ih_media_device($width, $height): string
+{
+    $width = (int)$width;
+    $height = (int)$height;
+    if ($width > 0 && $height > 0) {
+        if ($width > $height) {
+            return 'pc';
+        }
+        if ($height > $width) {
+            return 'mobile';
+        }
+    }
+    return 'square';
 }
 
 /** 清理用户输入的文件名（不含路径），移除分隔符、控制字符与 Windows 非法字符。 */
@@ -784,6 +881,7 @@ final class ImageHost
         $segments = explode('/', (string)$record['file']);
         $encoded = implode('/', array_map('rawurlencode', $segments));
         $record['url'] = ih_base_url() . '/imgs/' . rawurlencode((string)$record['group']) . '/' . $encoded;
+        $record['device'] = ih_media_device($record['width'] ?? 0, $record['height'] ?? 0);
         return $record;
     }
 
@@ -816,7 +914,8 @@ final class ImageHost
         return $images;
     }
 
-    public function summaries(): array
+    /** $device 为 pc/mobile 时，首页预览优先挑选对应方向的图片，与随机接口保持一致。 */
+    public function summaries(string $device = ''): array
     {
         $result = [];
         foreach ($this->groups() as $group) {
@@ -824,7 +923,16 @@ final class ImageHost
             $images = $this->scanGroupImages($id);
             $previews = [];
             if ($images) {
-                $record = $images[random_int(0, count($images) - 1)];
+                $candidates = [];
+                if ($device === 'pc' || $device === 'mobile') {
+                    $candidates = array_values(array_filter($images, static function (array $record) use ($device): bool {
+                        return ih_media_device($record['width'] ?? 0, $record['height'] ?? 0) === $device;
+                    }));
+                }
+                if (!$candidates) {
+                    $candidates = $images;
+                }
+                $record = $candidates[random_int(0, count($candidates) - 1)];
                 $previews[] = $this->publicRecord($record);
             }
             $group['count'] = count($images);
@@ -835,7 +943,7 @@ final class ImageHost
         return $result;
     }
 
-    public function listImages(string $groupId, int $page, int $perPage, string $query = ''): array
+    public function listImages(string $groupId, int $page, int $perPage, string $query = '', string $device = ''): array
     {
         $this->requireGroup($groupId);
         $page = max(1, $page);
@@ -847,6 +955,11 @@ final class ImageHost
                 return stripos((string)$record['original'], $query) !== false
                     || stripos((string)($record['name'] ?? ''), $query) !== false
                     || stripos((string)$record['file'], $query) !== false;
+            }));
+        }
+        if ($device === 'pc' || $device === 'mobile') {
+            $images = array_values(array_filter($images, static function (array $record) use ($device): bool {
+                return ih_media_device($record['width'] ?? 0, $record['height'] ?? 0) === $device;
             }));
         }
         $total = count($images);
@@ -862,7 +975,11 @@ final class ImageHost
         ];
     }
 
-    public function randomImage(string $groupId, string $exclude = ''): array
+    /**
+     * 随机取一张图。$device 为 pc 时优先返回横图，mobile 时优先返回竖图；
+     * 分组内没有匹配方向的图片时回退为任意一张，保证接口始终有结果。
+     */
+    public function randomImage(string $groupId, string $exclude = '', string $device = ''): array
     {
         $this->requireGroup($groupId);
         $directory = $this->groupDirectory($groupId);
@@ -872,6 +989,7 @@ final class ImageHost
 
         // 随机图片以实际文件夹为准，FTP 或手动放入的图片无需上传、无需重建索引。
         $exclude = str_replace('\\', '/', trim($exclude));
+        $wanted = ($device === 'pc' || $device === 'mobile') ? $device : '';
         $extensions = array_values((array)ih_config('allowed_mime'));
         $extensions[] = 'jpeg';
         $indexed = $this->indexedImages($groupId);
@@ -890,6 +1008,7 @@ final class ImageHost
             $files[] = $item;
         }
 
+        $fallback = null;
         while ($files) {
             $key = random_int(0, count($files) - 1);
             $item = $files[$key];
@@ -901,7 +1020,16 @@ final class ImageHost
             $filename = $item->getBasename();
             $record['id'] = pathinfo($filename, PATHINFO_FILENAME);
             $record['original'] = $filename;
+            if ($wanted !== '' && ih_media_device($record['width'] ?? 0, $record['height'] ?? 0) !== $wanted) {
+                if ($fallback === null) {
+                    $fallback = $record;
+                }
+                continue;
+            }
             return $this->publicRecord($record);
+        }
+        if ($fallback !== null) {
+            return $this->publicRecord($fallback);
         }
         throw new InvalidArgumentException('该分组暂无图片');
     }
@@ -1710,6 +1838,7 @@ final class VideoHost
         $segments = explode('/', (string)$record['file']);
         $encoded = implode('/', array_map('rawurlencode', $segments));
         $record['url'] = ih_base_url() . '/videos/' . rawurlencode((string)$record['group']) . '/' . $encoded;
+        $record['device'] = ih_media_device($record['width'] ?? 0, $record['height'] ?? 0);
         return $record;
     }
 
@@ -1861,7 +1990,8 @@ final class VideoHost
         return $meta;
     }
 
-    public function summaries(): array
+    /** $device 为 pc/mobile 时，首页视频预览优先挑选横屏/竖屏视频，与随机接口保持一致。 */
+    public function summaries(string $device = ''): array
     {
         $result = [];
         foreach ($this->groups() as $group) {
@@ -1869,7 +1999,20 @@ final class VideoHost
             $videos = $this->scanGroupVideos($id);
             $group['count'] = count($videos);
             $group['random_url'] = ih_base_url() . '/api.php?video=' . rawurlencode($id);
-            $group['sample'] = $videos ? $this->publicRecord($videos[0]) : null;
+            $sample = null;
+            if ($videos) {
+                $candidates = $videos;
+                if ($device === 'pc' || $device === 'mobile') {
+                    $matching = array_values(array_filter($videos, static function (array $record) use ($device): bool {
+                        return ih_media_device($record['width'] ?? 0, $record['height'] ?? 0) === $device;
+                    }));
+                    if ($matching) {
+                        $candidates = $matching;
+                    }
+                }
+                $sample = $this->publicRecord($candidates[0]);
+            }
+            $group['sample'] = $sample;
             $result[] = $group;
         }
         return $result;
@@ -1967,7 +2110,7 @@ final class VideoHost
         return $this->requireGroup($targetId);
     }
 
-    public function listVideos(string $groupId, int $page, int $perPage, string $query = ''): array
+    public function listVideos(string $groupId, int $page, int $perPage, string $query = '', string $device = ''): array
     {
         $this->requireGroup($groupId);
         $page = max(1, $page);
@@ -1979,6 +2122,11 @@ final class VideoHost
                 return stripos((string)$record['original'], $query) !== false
                     || stripos((string)($record['name'] ?? ''), $query) !== false
                     || stripos((string)$record['file'], $query) !== false;
+            }));
+        }
+        if ($device === 'pc' || $device === 'mobile') {
+            $videos = array_values(array_filter($videos, static function (array $record) use ($device): bool {
+                return ih_media_device($record['width'] ?? 0, $record['height'] ?? 0) === $device;
             }));
         }
         $total = count($videos);
@@ -1996,8 +2144,9 @@ final class VideoHost
 
     /**
      * 随机取一个视频，返回公开记录。
+     * $device 为 pc 时优先横屏视频，mobile 时优先竖屏视频；没有匹配时回退任意一个。
      */
-    public function randomVideo(string $groupId, string $exclude = ''): array
+    public function randomVideo(string $groupId, string $exclude = '', string $device = ''): array
     {
         $this->requireGroup($groupId);
         $directory = $this->groupDirectory($groupId);
@@ -2005,6 +2154,7 @@ final class VideoHost
             throw new InvalidArgumentException('该分组暂无视频');
         }
         $exclude = str_replace('\\', '/', trim($exclude));
+        $wanted = ($device === 'pc' || $device === 'mobile') ? $device : '';
         $extensions = array_values((array)ih_config('allowed_video_mime'));
         $indexed = $this->indexedVideos($groupId);
         $candidates = [];
@@ -2023,14 +2173,25 @@ final class VideoHost
         }
 
         // 未入库文件按需探测，抽到有效文件即返回，避免为一次随机请求跑满 ffprobe。
+        $fallback = null;
         while ($candidates) {
             $key = random_int(0, count($candidates) - 1);
             $candidate = $candidates[$key];
             array_splice($candidates, $key, 1);
             $record = $this->describeVideo($groupId, $candidate['item'], $indexed);
-            if ($record !== null) {
-                return $this->publicRecord($record);
+            if ($record === null) {
+                continue;
             }
+            if ($wanted !== '' && ih_media_device($record['width'] ?? 0, $record['height'] ?? 0) !== $wanted) {
+                if ($fallback === null) {
+                    $fallback = $record;
+                }
+                continue;
+            }
+            return $this->publicRecord($record);
+        }
+        if ($fallback !== null) {
+            return $this->publicRecord($fallback);
         }
         throw new InvalidArgumentException('该分组暂无视频');
     }
